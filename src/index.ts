@@ -2,6 +2,7 @@
 
 import { Hono } from 'hono';
 import { D1Database } from '@cloudflare/workers-types';
+import { getConnInfo } from 'hono/cloudflare-workers'
 
 // Extend the Env interface from worker-configuration.d.ts
 // This interface is automatically merged by TypeScript, no explicit import needed if worker-configuration.d.ts is in tsconfig includes
@@ -10,6 +11,17 @@ interface Env {
 }
 
 const app = new Hono<{ Bindings: Env }>();
+
+const allowedIPs = ['157.7.139.162', '127.0.0.1', '::1']; // 許可するIPアドレスのリスト
+
+app.use('*', (c, next) => {
+  const info = getConnInfo(c);
+  if (allowedIPs.includes(info.remote.address)) {
+    return next();
+  } else {
+    return c.text('Forbidden', 403);
+  }
+});
 
 // Helper to calculate duration in hours
 const calculateDuration = (start: string, end: string, breakHours: number): number => {
@@ -29,15 +41,57 @@ const calculateDuration = (start: string, end: string, breakHours: number): numb
     return Math.max(0, durationHours - breakHours);
 };
 
-// Root path - serves the main HTML page
-app.get('/', async (c) => {
+// 締め日ごとの請求期間を計算するヘルパー関数
+const getBillingCycleDates = (closingDay: number, targetMonthDate: Date = new Date()): { startDate: string, endDate: string, periodText: string } => {
+    // 基準となる月の末日を取得
+    const endOfTargetMonth = new Date(targetMonthDate.getFullYear(), targetMonthDate.getMonth() + 1, 0);
+
+    let periodEndDate: Date;
+    if (closingDay === 31) {
+        periodEndDate = endOfTargetMonth;
+    } else {
+        periodEndDate = new Date(targetMonthDate.getFullYear(), targetMonthDate.getMonth(), closingDay);
+    }
+
+    // 開始日は終了日の前月の締め日の翌日
+    let periodStartDate: Date;
+    if (closingDay === 31) {
+        periodStartDate = new Date(periodEndDate.getFullYear(), periodEndDate.getMonth(), 1); // 終了月の1日
+    } else {
+        periodStartDate = new Date(periodEndDate.getFullYear(), periodEndDate.getMonth() - 1, closingDay + 1);
+    }
+
+    // YYYY-MM-DD 形式にフォーマット
+    const formatDate = (date: Date): string => {
+        const y = date.getFullYear();
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const d = String(date.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    };
+
+    // 表示用の期間テキスト
+    const periodText = `${periodStartDate.getFullYear()}年${periodStartDate.getMonth() + 1}月${periodStartDate.getDate()}日 ～ ${periodEndDate.getFullYear()}年${periodEndDate.getMonth() + 1}月${periodEndDate.getDate()}日`;
+
+    return {
+        startDate: formatDate(periodStartDate),
+        endDate: formatDate(periodEndDate),
+        periodText: periodText
+    };
+};
+
+// Helper to wrap content with layout if not an HTMX request
+const renderHtml = (c: any, html: string, title: string = "勤務表アプリ") => {
+    if (c.req.header('HX-Request')) {
+        return c.html(html);
+    }
+
     return c.html(`
 <!DOCTYPE html>
 <html lang="ja">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>勤務表アプリ</title>
+    <title>${title}</title>
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bulma@0.9.4/css/bulma.min.css">
     <script src="https://unpkg.com/htmx.org@1.9.10" integrity="sha384-D1Kt99CQMDuVetoL1lrYwg5t+9QdHe7NLX/SoJYkXDFfX37iInKRy5xLSi8nO7UC" crossorigin="anonymous"></script>
 </head>
@@ -71,8 +125,7 @@ app.get('/', async (c) => {
     <section class="section">
         <div class="container">
             <div id="content">
-                <h1 class="title">ようこそ！</h1>
-                <p>取引先を選んで勤務時間を入力してください。</p>
+                ${html}
             </div>
         </div>
     </section>
@@ -109,6 +162,14 @@ app.get('/', async (c) => {
 </body>
 </html>
     `);
+};
+
+// Root path - serves the main HTML page
+app.get('/', async (c) => {
+    return renderHtml(c, `
+        <h1 class="title">ようこそ！</h1>
+        <p>取引先を選んで勤務時間を入力してください。</p>
+    `);
 });
 
 // Example route for /clients (will be replaced with actual D1 interaction)
@@ -136,7 +197,7 @@ app.get('/clients', async (c) => {
         </tr>
     `).join('');
 
-    return c.html(`
+    return renderHtml(c, `
         <h2 class="title is-3">取引先一覧</h2>
         <button class="button is-primary" hx-get="/clients/new" hx-target="#content" hx-push-url="true">新規取引先登録</button>
         <div id="client-list-table" class="mt-4">
@@ -160,12 +221,12 @@ app.get('/clients', async (c) => {
                 </div>
             `}
         </div>
-    `);
+    `, "取引先一覧 - 勤務表アプリ");
 });
 
 
 app.get('/clients/new', async (c) => {
-    return c.html(`
+    return renderHtml(c, `
         <h2 class="title is-3">新規取引先登録</h2>
         <form hx-post="/clients" hx-target="#content" hx-push-url="true">
             <div class="field">
@@ -200,7 +261,7 @@ app.get('/clients/new', async (c) => {
                 </div>
             </div>
         </form>
-    `);
+    `, "新規取引先登録 - 勤務表アプリ");
 });
 
 app.post('/clients', async (c) => {
@@ -224,7 +285,7 @@ app.post('/clients', async (c) => {
 
         // HTMX will replace #content with the response from /clients
         c.header('HX-Trigger', 'clientAdded'); // Optional: trigger a custom event
-        return c.redirect('/clients'); // Redirect to the clients list page
+        return c.redirect('/clients', 303); // Redirect to the clients list page
     } catch (error: any) {
         console.error("Error creating client:", error);
         return c.html(`<div class="notification is-danger">取引先の登録中にエラーが発生しました: ${error.message}</div>`, 500);
@@ -251,7 +312,7 @@ app.get('/clients/:id/edit', async (c) => {
         return c.html(`<div class="notification is-warning">指定されたクライアントが見つかりません。</div>`, 404);
     }
 
-    return c.html(`
+    return renderHtml(c, `
         <h2 class="title is-3">取引先情報編集</h2>
         <form hx-put="/clients/${client.id}" hx-target="#content" hx-push-url="true">
             <div class="field">
@@ -286,7 +347,7 @@ app.get('/clients/:id/edit', async (c) => {
                 </div>
             </div>
         </form>
-    `);
+    `, "取引先情報編集 - 勤務表アプリ");
 });
 
 app.put('/clients/:id', async (c) => {
@@ -313,7 +374,7 @@ app.put('/clients/:id', async (c) => {
 
         // HTMX will replace #content with the response from /clients
         c.header('HX-Trigger', 'clientUpdated'); // Optional: trigger a custom event
-        return c.redirect('/clients'); // Redirect to the clients list page
+        return c.redirect('/clients', 303); // Redirect to the clients list page
     } catch (error: any) {
         console.error("Error updating client:", error);
         return c.html(`<div class="notification is-danger">取引先の更新中にエラーが発生しました: ${error.message}</div>`, 500);
@@ -346,89 +407,6 @@ app.delete('/clients/:id', async (c) => {
     }
 });
 
-app.get('/work-entries', async (c) => {
-    const { KINMU_DB } = c.env;
-
-    let clients: any[] = [];
-    try {
-        const { results } = await KINMU_DB.prepare("SELECT id, name FROM clients ORDER BY name ASC").all();
-        clients = results || [];
-    } catch (error: any) {
-        console.error("Error fetching clients for work entries:", error);
-        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
-    }
-
-    let workEntries: any[] = [];
-    try {
-        // Fetch work entries with client name
-        const { results } = await KINMU_DB.prepare(`
-            SELECT
-                we.id,
-                we.client_id,
-                c.name AS client_name,
-                we.work_date,
-                we.start_time,
-                we.end_time,
-                we.break_hours,
-                we.description
-            FROM work_entries we
-            JOIN clients c ON we.client_id = c.id
-            ORDER BY we.work_date DESC, we.start_time DESC
-        `).all();
-        workEntries = results || [];
-    } catch (error: any) {
-        console.error("Error fetching work entries:", error);
-        return c.html(`<div class="notification is-danger">勤務時間の取得中にエラーが発生しました: ${error.message}</div>`, 500);
-    }
-
-    const workEntryRows = workEntries.map(entry => {
-        const duration = calculateDuration(entry.start_time, entry.end_time, entry.break_hours);
-        return `
-            <tr>
-                <td>${entry.work_date}</td>
-                <td>${entry.client_name}</td>
-                <td>${entry.start_time} - ${entry.end_time}</td>
-                <td>${entry.break_hours}h</td>
-                <td>${duration.toFixed(2)}h</td>
-                <td>${entry.description || ''}</td>
-                <td>
-                    <button class="button is-small is-info" hx-get="/work-entries/${entry.id}/edit" hx-target="#content" hx-push-url="true">編集</button>
-                    <button class="button is-small is-danger ml-2" hx-delete="/work-entries/${entry.id}" hx-confirm="本当に削除しますか？" hx-target="closest tr" hx-swap="outerHTML settle:1s">削除</button>
-                </td>
-            </tr>
-        `;
-    }).join('');
-
-    return c.html(`
-        <h2 class="title is-3">勤務時間入力・一覧</h2>
-        <button class="button is-primary" hx-get="/work-entries/new" hx-target="#content" hx-push-url="true">新規勤務時間登録</button>
-        <div id="work-entry-list-table" class="mt-4">
-            ${workEntries.length > 0 ? `
-                <table class="table is-striped is-hoverable is-fullwidth">
-                    <thead>
-                        <tr>
-                            <th>日付</th>
-                            <th>取引先</th>
-                            <th>時間帯</th>
-                            <th>休憩</th>
-                            <th>実働時間</th>
-                            <th>説明</th>
-                            <th>アクション</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        ${workEntryRows}
-                    </tbody>
-                </table>
-            ` : `
-                <div class="notification is-info">
-                    まだ勤務時間が登録されていません。新しい勤務時間を登録してください。
-                </div>
-            `}
-        </div>
-    `);
-});
-
 app.get('/work-entries/new', async (c) => {
     const { KINMU_DB } = c.env;
 
@@ -443,7 +421,7 @@ app.get('/work-entries/new', async (c) => {
 
     const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
 
-    return c.html(`
+    return renderHtml(c, `
         <h2 class="title is-3">新規勤務時間登録</h2>
         <form hx-post="/work-entries" hx-target="#content" hx-push-url="true">
             <div class="field">
@@ -499,7 +477,7 @@ app.get('/work-entries/new', async (c) => {
                 </div>
             </div>
         </form>
-    `);
+    `, "新規勤務時間登録 - 勤務表アプリ");
 });
 
 app.post('/work-entries', async (c) => {
@@ -525,7 +503,7 @@ app.post('/work-entries', async (c) => {
         ).bind(id, client_id, work_date, start_time, end_time, break_hours, description).run();
 
         c.header('HX-Trigger', 'workEntryAdded'); // Optional: trigger a custom event
-        return c.redirect('/work-entries'); // Redirect to the work entries list page
+        return c.redirect('/work-entries', 303); // Redirect to the work entries list page
     } catch (error: any) {
         console.error("Error creating work entry:", error);
         return c.html(`<div class="notification is-danger">勤務時間の登録中にエラーが発生しました: ${error.message}</div>`, 500);
@@ -561,7 +539,7 @@ app.get('/work-entries/:id/edit', async (c) => {
         return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
     }
 
-    return c.html(`
+    return renderHtml(c, `
         <h2 class="title is-3">勤務時間編集</h2>
         <form hx-put="/work-entries/${workEntry.id}" hx-target="#content" hx-push-url="true">
             <div class="field">
@@ -617,7 +595,7 @@ app.get('/work-entries/:id/edit', async (c) => {
                 </div>
             </div>
         </form>
-    `);
+    `, "勤務時間編集 - 勤務表アプリ");
 });
 
 app.put('/work-entries/:id', async (c) => {
@@ -646,7 +624,7 @@ app.put('/work-entries/:id', async (c) => {
         }
 
         c.header('HX-Trigger', 'workEntryUpdated'); // Optional: trigger a custom event
-        return c.redirect('/work-entries'); // Redirect to the work entries list page
+        return c.redirect('/work-entries', 303); // Redirect to the work entries list page
     } catch (error: any) {
         console.error("Error updating work entry:", error);
         return c.html(`<div class="notification is-danger">勤務時間の更新中にエラーが発生しました: ${error.message}</div>`, 500);
@@ -681,6 +659,24 @@ app.delete('/work-entries/:id', async (c) => {
 
 app.get('/reports/billing', async (c) => {
     const { KINMU_DB } = c.env;
+    const targetMonthStr = c.req.query('month') || ''; // YYYY-MM
+
+    let targetDate = new Date();
+    if (targetMonthStr) {
+        const [year, month] = targetMonthStr.split('-').map(Number);
+        targetDate = new Date(year, month - 1, 1);
+    }
+
+    // 月の選択肢を作成（前後6ヶ月）
+    const monthOptions = [];
+    const now = new Date();
+    for (let i = -6; i <= 6; i++) {
+        const d = new Date(now.getFullYear(), now.getMonth() + i, 1);
+        const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const label = `${d.getFullYear()}年${d.getMonth() + 1}月`;
+        const selected = val === (targetMonthStr || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`) ? 'selected' : '';
+        monthOptions.push(`<option value="${val}" ${selected}>${label}</option>`);
+    }
 
     // Fetch all clients
     let clients: any[] = [];
@@ -692,18 +688,21 @@ app.get('/reports/billing', async (c) => {
         return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
     }
 
-    const billingReport: { clientName: string, totalHours: number, hourlyRate: number, totalAmount: number }[] = [];
+    const billingReport: { clientName: string, periodText: string, totalHours: number, hourlyRate: number, totalAmount: number }[] = [];
 
-    // Calculate total hours and amount for each client
+    // Calculate total hours and amount for each client based on their billing cycle
     for (const client of clients) {
+        const { startDate, endDate, periodText } = getBillingCycleDates(client.closing_day, targetDate);
+
         let clientWorkEntries: any[] = [];
         try {
+            // Fetch work entries within the current billing cycle
             const { results } = await KINMU_DB.prepare(
-                "SELECT start_time, end_time, break_hours FROM work_entries WHERE client_id = ?"
-            ).bind(client.id).all();
+                "SELECT start_time, end_time, break_hours FROM work_entries WHERE client_id = ? AND work_date >= ? AND work_date <= ?"
+            ).bind(client.id, startDate, endDate).all();
             clientWorkEntries = results || [];
         } catch (error: any) {
-            console.error(`Error fetching work entries for client ${client.name}:`, error);
+            console.error(`Error fetching work entries for client ${client.name} (${startDate} to ${endDate}):`, error);
             // Continue to next client if error occurs for one
             continue;
         }
@@ -715,32 +714,55 @@ app.get('/reports/billing', async (c) => {
 
         const totalAmount = totalHours * client.hourly_rate;
 
-        billingReport.push({
-            clientName: client.name,
-            totalHours: totalHours,
-            hourlyRate: client.hourly_rate,
-            totalAmount: totalAmount,
-        });
+        if (totalHours > 0) {
+            billingReport.push({
+                clientName: client.name,
+                periodText: periodText,
+                totalHours: totalHours,
+                hourlyRate: client.hourly_rate,
+                totalAmount: totalAmount,
+            });
+        }
     }
 
     const reportRows = billingReport.map(report => `
         <tr>
             <td>${report.clientName}</td>
+            <td>${report.periodText}</td>
             <td>${report.totalHours.toFixed(2)}h</td>
             <td>${report.hourlyRate.toLocaleString()}円</td>
             <td>${report.totalAmount.toLocaleString()}円</td>
         </tr>
     `).join('');
 
-    return c.html(`
-        <h2 class="title is-3">請求レポート (累計)</h2>
+    return renderHtml(c, `
+        <h2 class="title is-3">請求レポート (締め日別)</h2>
+
+        <div class="field is-horizontal mb-5">
+            <div class="field-label is-normal">
+                <label class="label">表示月を選択</label>
+            </div>
+            <div class="field-body">
+                <div class="field">
+                    <div class="control">
+                        <div class="select">
+                            <select name="month" hx-get="/reports/billing" hx-target="#content" hx-push-url="true">
+                                ${monthOptions.join('')}
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div id="billing-report-table" class="mt-4">
             ${billingReport.length > 0 ? `
                 <table class="table is-striped is-hoverable is-fullwidth">
                     <thead>
                         <tr>
                             <th>取引先名</th>
-                            <th>累計勤務時間</th>
+                            <th>請求期間</th>
+                            <th>勤務時間合計</th>
                             <th>時給単価</th>
                             <th>請求金額</th>
                         </tr>
@@ -751,13 +773,153 @@ app.get('/reports/billing', async (c) => {
                 </table>
             ` : `
                 <div class="notification is-info">
-                    まだ請求情報がありません。
+                    指定された期間の請求情報がありません。
                 </div>
             `}
         </div>
-        <p class="mt-4">※ このレポートは、各取引先について登録されている全ての勤務時間を集計したものです。</p>
-        <p>締め日を考慮したレポートは今後の開発で対応予定です。</p>
-    `);
+        <p class="mt-4">※ 各取引先に設定された締め日に基づいて期間内の勤務時間を集計しています。</p>
+    `, "請求レポート - 勤務表アプリ");
+});
+
+app.get('/work-entries', async (c) => {
+    const { KINMU_DB } = c.env;
+    const selectedClientId = c.req.query('client_id_filter') || '';
+    const now = new Date();
+    const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const selectedMonth = c.req.query('month_filter') || currentMonth; // デフォルトを現在月に設定
+
+    // 月の選択肢を作成（前後12ヶ月）
+    const monthOptions = [];
+    for (let i = -12; i <= 2; i++) {
+        const d = new Date(now.getFullYear(), now.getMonth() + i, 1);
+        const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        const label = `${d.getFullYear()}年${d.getMonth() + 1}月`;
+        const selected = val === selectedMonth ? 'selected' : '';
+        monthOptions.push(`<option value="${val}" ${selected}>${label}</option>`);
+    }
+
+    let clients: any[] = [];
+    try {
+        const { results } = await KINMU_DB.prepare("SELECT id, name FROM clients ORDER BY name ASC").all();
+        clients = results || [];
+    } catch (error: any) {
+        console.error("Error fetching clients for work entries:", error);
+        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+    }
+
+    let workEntries: any[] = [];
+    try {
+        let query = `
+            SELECT
+                we.id,
+                we.client_id,
+                c.name AS client_name,
+                we.work_date,
+                we.start_time,
+                we.end_time,
+                we.break_hours,
+                we.description
+            FROM work_entries we
+            JOIN clients c ON we.client_id = c.id
+        `;
+        const params: (string | number)[] = [];
+        const whereClauses: string[] = [];
+
+        if (selectedClientId) {
+            whereClauses.push(`we.client_id = ?`);
+            params.push(selectedClientId);
+        }
+
+        if (selectedMonth) {
+            whereClauses.push(`we.work_date LIKE ?`);
+            params.push(`${selectedMonth}-%`);
+        }
+
+        if (whereClauses.length > 0) {
+            query += ` WHERE ${whereClauses.join(' AND ')}`;
+        }
+
+        query += ` ORDER BY we.work_date DESC, we.start_time DESC`;
+
+        const { results } = await KINMU_DB.prepare(query).bind(...params).all();
+        workEntries = results || [];
+    } catch (error: any) {
+        console.error("Error fetching work entries:", error);
+        return c.html(`<div class="notification is-danger">勤務時間の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+    }
+
+    let totalHours = 0;
+    const workEntryRows = workEntries.map(entry => {
+        const duration = calculateDuration(entry.start_time, entry.end_time, entry.break_hours);
+        totalHours += duration;
+        return `
+            <tr>
+                <td>${entry.work_date}</td>
+                <td>${entry.client_name}</td>
+                <td>${entry.start_time} - ${entry.end_time}</td>
+                <td>${entry.break_hours}h</td>
+                <td>${duration.toFixed(2)}h</td>
+                <td>${entry.description || ''}</td>
+                <td>
+                    <button class="button is-small is-info" hx-get="/work-entries/${entry.id}/edit" hx-target="#content" hx-push-url="true">編集</button>
+                    <button class="button is-small is-danger ml-2" hx-delete="/work-entries/${entry.id}" hx-confirm="本当に削除しますか？" hx-target="closest tr" hx-swap="outerHTML settle:1s">削除</button>
+                </td>
+            </tr>
+        `;
+    }).join('');
+
+    return renderHtml(c, `
+        <h2 class="title is-3">勤務時間入力・一覧</h2>
+        <div class="field is-grouped">
+            <div class="control">
+                <button class="button is-primary" hx-get="/work-entries/new" hx-target="#content" hx-push-url="true">新規勤務時間登録</button>
+            </div>
+            <div class="control">
+                <div class="select">
+                    <select name="month_filter" hx-get="/work-entries" hx-target="#content" hx-push-url="true" hx-include="[name='client_id_filter']">
+                        <option value="">全ての期間</option>
+                        ${monthOptions.join('')}
+                    </select>
+                </div>
+            </div>
+            <div class="control is-expanded">
+                <div class="select is-fullwidth">
+                    <select name="client_id_filter" hx-get="/work-entries" hx-target="#content" hx-push-url="true" hx-include="[name='month_filter']">
+                        <option value="">全ての取引先</option>
+                        ${clients.map(client => `<option value="${client.id}" ${client.id === selectedClientId ? 'selected' : ''}>${client.name}</option>`).join('')}
+                    </select>
+                </div>
+            </div>
+        </div>
+
+        <div id="work-entry-list-container" class="mt-4">
+            ${workEntries.length > 0 ? `
+                <div class="notification is-primary is-light">
+                    <strong>合計実働時間: ${totalHours.toFixed(2)}h</strong>
+                </div>
+                <table class="table is-striped is-hoverable is-fullwidth">
+                    <thead>
+                        <tr>
+                            <th>日付</th>
+                            <th>取引先</th>
+                            <th>時間帯</th>
+                            <th>休憩</th>
+                            <th>実働時間</th>
+                            <th>説明</th>
+                            <th>アクション</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${workEntryRows}
+                    </tbody>
+                </table>
+            ` : `
+                <div class="notification is-info">
+                    条件に一致する勤務時間が登録されていません。
+                </div>
+            `}
+        </div>
+    `, "勤務時間入力・一覧 - 勤務表アプリ");
 });
 
 export default app;

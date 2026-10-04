@@ -7,48 +7,42 @@ import {
 import { describe, it, expect } from "vitest";
 import worker from "../src";
 
-describe("Hello World user worker", () => {
-	describe("request for /message", () => {
-		it('/ responds with "Hello, World!" (unit style)', async () => {
-			const request = new Request<unknown, IncomingRequestCfProperties>(
-				"http://example.com/message"
-			);
-			// Create an empty context to pass to `worker.fetch()`.
-			const ctx = createExecutionContext();
-			const response = await worker.fetch(request, env, ctx);
-			// Wait for all `Promise`s passed to `ctx.waitUntil()` to settle before running test assertions
-			await waitOnExecutionContext(ctx);
-			expect(await response.text()).toMatchInlineSnapshot(`"Hello, World!"`);
+describe("Kinmu App", () => {
+	describe("Root route", () => {
+		it('responds with welcome message', async () => {
+			const request = new Request("http://example.com/");
+			const response = await worker.fetch(request, env, createExecutionContext());
+			const text = await response.text();
+			expect(text).toContain("ようこそ！");
 		});
+    });
 
-		it('responds with "Hello, World!" (integration style)', async () => {
-			const request = new Request("http://example.com/message");
-			const response = await SELF.fetch(request);
-			expect(await response.text()).toMatchInlineSnapshot(`"Hello, World!"`);
-		});
-	});
+	describe("Work Entries", () => {
+		it('returns 303 redirect on successful update', async () => {
+            // Initialize database
+            const schema = `
+                CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, hourly_rate REAL, closing_day INTEGER);
+                CREATE TABLE IF NOT EXISTS work_entries (id TEXT PRIMARY KEY, client_id TEXT, work_date TEXT, start_time TEXT, end_time TEXT, break_hours REAL, description TEXT);
+            `;
+            await env.KINMU_DB.exec(schema);
 
-	describe("request for /random", () => {
-		it("/ responds with a random UUID (unit style)", async () => {
-			const request = new Request<unknown, IncomingRequestCfProperties>(
-				"http://example.com/random"
-			);
-			// Create an empty context to pass to `worker.fetch()`.
-			const ctx = createExecutionContext();
-			const response = await worker.fetch(request, env, ctx);
-			// Wait for all `Promise`s passed to `ctx.waitUntil()` to settle before running test assertions
-			await waitOnExecutionContext(ctx);
-			expect(await response.text()).toMatch(
-				/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/
-			);
-		});
+			const id = "test-id";
+			const formData = new FormData();
+			formData.append("client_id", "client-1");
+			formData.append("work_date", "2026-05-25");
+			formData.append("start_time", "09:00");
+			formData.append("end_time", "18:00");
+			formData.append("break_hours", "1.0");
 
-		it("responds with a random UUID (integration style)", async () => {
-			const request = new Request("http://example.com/random");
-			const response = await SELF.fetch(request);
-			expect(await response.text()).toMatch(
-				/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/
-			);
+			const request = new Request(`http://example.com/work-entries/${id}`, {
+				method: "PUT",
+				body: formData,
+			});
+			
+			const response = await worker.fetch(request, env, createExecutionContext());
+			
+			expect(response.status).toBe(303);
+            expect(response.headers.get("Location")).toBe("/work-entries");
 		});
 	});
 });
