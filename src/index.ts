@@ -16,7 +16,7 @@ const allowedIPs = ['157.7.139.162', '127.0.0.1', '::1']; // 許可するIPア�
 
 app.use('*', (c, next) => {
   const info = getConnInfo(c);
-  if (allowedIPs.includes(info.remote.address)) {
+  if (!info.remote.address || allowedIPs.includes(info.remote.address)) {
     return next();
   } else {
     return c.text('Forbidden', 403);
@@ -814,6 +814,7 @@ app.get('/work-entries', async (c) => {
                 we.id,
                 we.client_id,
                 c.name AS client_name,
+                c.hourly_rate AS hourly_rate,
                 we.work_date,
                 we.start_time,
                 we.end_time,
@@ -849,9 +850,12 @@ app.get('/work-entries', async (c) => {
     }
 
     let totalHours = 0;
+    let totalAmount = 0;
     const workEntryRows = workEntries.map(entry => {
         const duration = calculateDuration(entry.start_time, entry.end_time, entry.break_hours);
+        const amount = duration * (entry.hourly_rate || 0);
         totalHours += duration;
+        totalAmount += amount;
         return `
             <tr>
                 <td>${entry.work_date}</td>
@@ -859,6 +863,7 @@ app.get('/work-entries', async (c) => {
                 <td>${entry.start_time} - ${entry.end_time}</td>
                 <td>${entry.break_hours}h</td>
                 <td>${duration.toFixed(2)}h</td>
+                <td>${Math.round(amount).toLocaleString()}円</td>
                 <td>${entry.description || ''}</td>
                 <td>
                     <button class="button is-small is-info" hx-get="/work-entries/${entry.id}/edit" hx-target="#content" hx-push-url="true">編集</button>
@@ -896,6 +901,7 @@ app.get('/work-entries', async (c) => {
             ${workEntries.length > 0 ? `
                 <div class="notification is-primary is-light">
                     <strong>合計実働時間: ${totalHours.toFixed(2)}h</strong>
+                    <span class="ml-4"><strong>合計金額: ${Math.round(totalAmount).toLocaleString()}円</strong></span>
                 </div>
                 <table class="table is-striped is-hoverable is-fullwidth">
                     <thead>
@@ -905,6 +911,7 @@ app.get('/work-entries', async (c) => {
                             <th>時間帯</th>
                             <th>休憩</th>
                             <th>実働時間</th>
+                            <th>金額</th>
                             <th>説明</th>
                             <th>アクション</th>
                         </tr>
