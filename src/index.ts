@@ -2,6 +2,7 @@
 
 import { Hono } from 'hono';
 import { D1Database } from '@cloudflare/workers-types';
+import { getConnInfo } from 'hono/cloudflare-workers'
 
 // Extend the Env interface from worker-configuration.d.ts
 // This interface is automatically merged by TypeScript, no explicit import needed if worker-configuration.d.ts is in tsconfig includes
@@ -10,6 +11,17 @@ interface Env {
 }
 
 const app = new Hono<{ Bindings: Env }>();
+
+const allowedIPs = ['157.7.139.162', '127.0.0.1', '::1']; // 許可するIPアドレスのリスト
+
+app.use('*', (c, next) => {
+  const info = getConnInfo(c);
+  if (!info.remote.address || allowedIPs.includes(info.remote.address)) {
+    return next();
+  } else {
+    return c.text('Forbidden', 403);
+  }
+});
 
 // Helper to calculate duration in hours
 const calculateDuration = (start: string, end: string, breakHours: number): number => {
