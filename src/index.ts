@@ -12,11 +12,8 @@ interface Env {
 
 const app = new Hono<{ Bindings: Env }>();
 
-const allowedIPs = ['157.7.139.162', '127.0.0.1', '::1']; // 許可するIPアドレスのリスト
-
 app.use('*', (c, next) => {
-  const info = getConnInfo(c);
-  if (!info.remote.address || allowedIPs.includes(info.remote.address)) {
+  if (c.env.ALLOWED_IPS.split(',').includes(c.req.header('CF-Connecting-IP'))) {
     return next();
   } else {
     return c.text('Forbidden', 403);
