@@ -1,24 +1,41 @@
 // src/index.ts
 
 import { Hono } from 'hono';
-import { D1Database } from '@cloudflare/workers-types';
-import { getConnInfo } from 'hono/cloudflare-workers'
+import type { D1Database } from '@cloudflare/workers-types';
 
 // Extend the Env interface from worker-configuration.d.ts
 // This interface is automatically merged by TypeScript, no explicit import needed if worker-configuration.d.ts is in tsconfig includes
 interface Env {
 	KINMU_DB: D1Database;
+	ALLOWED_IPS: string; // Comma-separated list of allowed IPs
 }
 
 const app = new Hono<{ Bindings: Env }>();
 
-app.use('*', (c, next) => {
-  if (c.env.ALLOWED_IPS.split(',').includes(c.req.header('CF-Connecting-IP'))) {
-    return next();
-  } else {
-    return c.text('Forbidden', 403);
-  }
+app.use('*', async (c, next) => {
+  const allowed = (c.env.ALLOWED_IPS ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  const ip = c.req.header('CF-Connecting-IP') ?? '';
+  if (!allowed.includes(ip)) return c.text('Forbidden', 403);
+  await next();
 });
+
+// HTMLエスケープ (XSS対策): ユーザー入力やDBの値をテンプレートに埋め込むときは必ず通す
+const esc = (value: unknown): string =>
+    String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+// 入力形式の検証 (保存前に弾く): 日付は YYYY-MM-DD、時刻は HH:MM
+const isValidDate = (v: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(v);
+const isValidTime = (v: string): boolean => /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+
+// 日本時間(JST)の現在日時。Workers の実行環境は UTC のため、そのまま new Date() を使うと
+// 日本時間の 0:00〜9:00 に「今日」「今月」が前日・前月になる。
+const nowJst = (): Date => new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Tokyo' }));
+const todayJst = (): string => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' }); // YYYY-MM-DD
 
 // Helper to calculate duration in hours
 const calculateDuration = (start: string, end: string, breakHours: number): number => {
@@ -39,7 +56,7 @@ const calculateDuration = (start: string, end: string, breakHours: number): numb
 };
 
 // 締め日ごとの請求期間を計算するヘルパー関数
-const getBillingCycleDates = (closingDay: number, targetMonthDate: Date = new Date()): { startDate: string, endDate: string, periodText: string } => {
+const getBillingCycleDates = (closingDay: number, targetMonthDate: Date = nowJst()): { startDate: string, endDate: string, periodText: string } => {
     // 基準となる月の末日を取得
     const endOfTargetMonth = new Date(targetMonthDate.getFullYear(), targetMonthDate.getMonth() + 1, 0);
 
@@ -179,12 +196,12 @@ app.get('/clients', async (c) => {
         clients = results || [];
     } catch (error: any) {
         console.error("Error fetching clients:", error);
-        return c.html(`<div class="notification is-danger">エラーが発生しました: ${error.message}</div>`);
+        return c.html(`<div class="notification is-danger">エラーが発生しました: ${esc(error.message)}</div>`);
     }
 
     const clientRows = clients.map(client => `
         <tr>
-            <td>${client.name}</td>
+            <td>${esc(client.name)}</td>
             <td>${client.hourly_rate}円</td>
             <td>${client.closing_day === 31 ? '月末' : `${client.closing_day}日`}</td>
             <td>
@@ -285,7 +302,7 @@ app.post('/clients', async (c) => {
         return c.redirect('/clients', 303); // Redirect to the clients list page
     } catch (error: any) {
         console.error("Error creating client:", error);
-        return c.html(`<div class="notification is-danger">取引先の登録中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">取引先の登録中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 });
 
@@ -302,7 +319,7 @@ app.get('/clients/:id/edit', async (c) => {
         client = await KINMU_DB.prepare("SELECT * FROM clients WHERE id = ?").bind(clientId).first();
     } catch (error: any) {
         console.error("Error fetching client for edit:", error);
-        return c.html(`<div class="notification is-danger">クライアントの取得中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">クライアントの取得中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 
     if (!client) {
@@ -315,7 +332,7 @@ app.get('/clients/:id/edit', async (c) => {
             <div class="field">
                 <label class="label">取引先名</label>
                 <div class="control">
-                    <input class="input" type="text" name="name" value="${client.name}" required>
+                    <input class="input" type="text" name="name" value="${esc(client.name)}" required>
                 </div>
             </div>
             <div class="field">
@@ -374,7 +391,7 @@ app.put('/clients/:id', async (c) => {
         return c.redirect('/clients', 303); // Redirect to the clients list page
     } catch (error: any) {
         console.error("Error updating client:", error);
-        return c.html(`<div class="notification is-danger">取引先の更新中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">取引先の更新中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 });
 
@@ -400,7 +417,7 @@ app.delete('/clients/:id', async (c) => {
         return c.body(null, 200);
     } catch (error: any) {
         console.error("Error deleting client:", error);
-        return c.html(`<div class="notification is-danger">取引先の削除中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">取引先の削除中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 });
 
@@ -413,10 +430,10 @@ app.get('/work-entries/new', async (c) => {
         clients = results || [];
     } catch (error: any) {
         console.error("Error fetching clients for new work entry form:", error);
-        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 
-    const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
+    const today = todayJst(); // YYYY-MM-DD (JST)
 
     return renderHtml(c, `
         <h2 class="title is-3">新規勤務時間登録</h2>
@@ -427,7 +444,7 @@ app.get('/work-entries/new', async (c) => {
                     <div class="select is-fullwidth">
                         <select name="client_id" required>
                             <option value="">取引先を選択してください</option>
-                            ${clients.map(client => `<option value="${client.id}">${client.name}</option>`).join('')}
+                            ${clients.map(client => `<option value="${client.id}">${esc(client.name)}</option>`).join('')}
                         </select>
                     </div>
                 </div>
@@ -488,7 +505,7 @@ app.post('/work-entries', async (c) => {
     const break_hours = parseFloat(body.break_hours as string);
     const description = body.description as string || null;
 
-    if (!client_id || !work_date || !start_time || !end_time || isNaN(break_hours) || break_hours < 0) {
+    if (!client_id || !isValidDate(work_date) || !isValidTime(start_time) || !isValidTime(end_time) || isNaN(break_hours) || break_hours < 0) {
         return c.html(`<div class="notification is-danger">入力データが無効です。全ての項目を正しく入力してください。</div>`, 400);
     }
 
@@ -503,7 +520,7 @@ app.post('/work-entries', async (c) => {
         return c.redirect('/work-entries', 303); // Redirect to the work entries list page
     } catch (error: any) {
         console.error("Error creating work entry:", error);
-        return c.html(`<div class="notification is-danger">勤務時間の登録中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">勤務時間の登録中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 });
 
@@ -520,7 +537,7 @@ app.get('/work-entries/:id/edit', async (c) => {
         workEntry = await KINMU_DB.prepare("SELECT * FROM work_entries WHERE id = ?").bind(workEntryId).first();
     } catch (error: any) {
         console.error("Error fetching work entry for edit:", error);
-        return c.html(`<div class="notification is-danger">勤務時間の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">勤務時間の取得中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 
     if (!workEntry) {
@@ -533,7 +550,7 @@ app.get('/work-entries/:id/edit', async (c) => {
         clients = results || [];
     } catch (error: any) {
         console.error("Error fetching clients for edit work entry form:", error);
-        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 
     return renderHtml(c, `
@@ -545,7 +562,7 @@ app.get('/work-entries/:id/edit', async (c) => {
                     <div class="select is-fullwidth">
                         <select name="client_id" required>
                             <option value="">取引先を選択してください</option>
-                            ${clients.map(client => `<option value="${client.id}" ${workEntry.client_id === client.id ? 'selected' : ''}>${client.name}</option>`).join('')}
+                            ${clients.map(client => `<option value="${client.id}" ${workEntry.client_id === client.id ? 'selected' : ''}>${esc(client.name)}</option>`).join('')}
                         </select>
                     </div>
                 </div>
@@ -554,18 +571,18 @@ app.get('/work-entries/:id/edit', async (c) => {
             <div class="field">
                 <label class="label">日付</label>
                 <div class="control">
-                    <input class="input" type="date" name="work_date" value="${workEntry.work_date}" required>
+                    <input class="input" type="date" name="work_date" value="${esc(workEntry.work_date)}" required>
                 </div>
             </div>
 
             <div class="field is-grouped">
                 <div class="field control is-expanded">
                     <label class="label">開始時間</label>
-                    <input class="input" type="time" name="start_time" value="${workEntry.start_time}" required>
+                    <input class="input" type="time" name="start_time" value="${esc(workEntry.start_time)}" required>
                 </div>
                 <div class="field control is-expanded">
                     <label class="label">終了時間</label>
-                    <input class="input" type="time" name="end_time" value="${workEntry.end_time}" required>
+                    <input class="input" type="time" name="end_time" value="${esc(workEntry.end_time)}" required>
                 </div>
             </div>
 
@@ -579,7 +596,7 @@ app.get('/work-entries/:id/edit', async (c) => {
             <div class="field">
                 <label class="label">作業内容 (任意)</label>
                 <div class="control">
-                    <textarea class="textarea" name="description" rows="3">${workEntry.description || ''}</textarea>
+                    <textarea class="textarea" name="description" rows="3">${esc(workEntry.description)}</textarea>
                 </div>
             </div>
 
@@ -607,7 +624,7 @@ app.put('/work-entries/:id', async (c) => {
     const break_hours = parseFloat(body.break_hours as string);
     const description = body.description as string || null;
 
-    if (!workEntryId || !client_id || !work_date || !start_time || !end_time || isNaN(break_hours) || break_hours < 0) {
+    if (!workEntryId || !client_id || !isValidDate(work_date) || !isValidTime(start_time) || !isValidTime(end_time) || isNaN(break_hours) || break_hours < 0) {
         return c.html(`<div class="notification is-danger">入力データが無効です。全ての項目を正しく入力してください。</div>`, 400);
     }
 
@@ -624,7 +641,7 @@ app.put('/work-entries/:id', async (c) => {
         return c.redirect('/work-entries', 303); // Redirect to the work entries list page
     } catch (error: any) {
         console.error("Error updating work entry:", error);
-        return c.html(`<div class="notification is-danger">勤務時間の更新中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">勤務時間の更新中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 });
 
@@ -650,7 +667,7 @@ app.delete('/work-entries/:id', async (c) => {
         return c.body(null, 200);
     } catch (error: any) {
         console.error("Error deleting work entry:", error);
-        return c.html(`<div class="notification is-danger">勤務時間の削除中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">勤務時間の削除中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 });
 
@@ -658,7 +675,7 @@ app.get('/reports/billing', async (c) => {
     const { KINMU_DB } = c.env;
     const targetMonthStr = c.req.query('month') || ''; // YYYY-MM
 
-    let targetDate = new Date();
+    let targetDate = nowJst();
     if (targetMonthStr) {
         const [year, month] = targetMonthStr.split('-').map(Number);
         targetDate = new Date(year, month - 1, 1);
@@ -666,7 +683,7 @@ app.get('/reports/billing', async (c) => {
 
     // 月の選択肢を作成（前後6ヶ月）
     const monthOptions = [];
-    const now = new Date();
+    const now = nowJst();
     for (let i = -6; i <= 6; i++) {
         const d = new Date(now.getFullYear(), now.getMonth() + i, 1);
         const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
@@ -682,7 +699,7 @@ app.get('/reports/billing', async (c) => {
         clients = results || [];
     } catch (error: any) {
         console.error("Error fetching clients for billing report:", error);
-        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 
     const billingReport: { clientName: string, periodText: string, totalHours: number, hourlyRate: number, totalAmount: number }[] = [];
@@ -724,7 +741,7 @@ app.get('/reports/billing', async (c) => {
 
     const reportRows = billingReport.map(report => `
         <tr>
-            <td>${report.clientName}</td>
+            <td>${esc(report.clientName)}</td>
             <td>${report.periodText}</td>
             <td>${report.totalHours.toFixed(2)}h</td>
             <td>${report.hourlyRate.toLocaleString()}円</td>
@@ -781,7 +798,7 @@ app.get('/reports/billing', async (c) => {
 app.get('/work-entries', async (c) => {
     const { KINMU_DB } = c.env;
     const selectedClientId = c.req.query('client_id_filter') || '';
-    const now = new Date();
+    const now = nowJst();
     const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     const selectedMonth = c.req.query('month_filter') || currentMonth; // デフォルトを現在月に設定
 
@@ -801,7 +818,7 @@ app.get('/work-entries', async (c) => {
         clients = results || [];
     } catch (error: any) {
         console.error("Error fetching clients for work entries:", error);
-        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">取引先の取得中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 
     let workEntries: any[] = [];
@@ -843,7 +860,7 @@ app.get('/work-entries', async (c) => {
         workEntries = results || [];
     } catch (error: any) {
         console.error("Error fetching work entries:", error);
-        return c.html(`<div class="notification is-danger">勤務時間の取得中にエラーが発生しました: ${error.message}</div>`, 500);
+        return c.html(`<div class="notification is-danger">勤務時間の取得中にエラーが発生しました: ${esc(error.message)}</div>`, 500);
     }
 
     let totalHours = 0;
@@ -855,13 +872,13 @@ app.get('/work-entries', async (c) => {
         totalAmount += amount;
         return `
             <tr>
-                <td>${entry.work_date}</td>
-                <td>${entry.client_name}</td>
-                <td>${entry.start_time} - ${entry.end_time}</td>
+                <td>${esc(entry.work_date)}</td>
+                <td>${esc(entry.client_name)}</td>
+                <td>${esc(entry.start_time)} - ${esc(entry.end_time)}</td>
                 <td>${entry.break_hours}h</td>
                 <td>${duration.toFixed(2)}h</td>
                 <td>${Math.round(amount).toLocaleString()}円</td>
-                <td>${entry.description || ''}</td>
+                <td>${esc(entry.description)}</td>
                 <td>
                     <button class="button is-small is-info" hx-get="/work-entries/${entry.id}/edit" hx-target="#content" hx-push-url="true">編集</button>
                     <button class="button is-small is-danger ml-2" hx-delete="/work-entries/${entry.id}" hx-confirm="本当に削除しますか？" hx-target="closest tr" hx-swap="outerHTML settle:1s">削除</button>
@@ -888,7 +905,7 @@ app.get('/work-entries', async (c) => {
                 <div class="select is-fullwidth">
                     <select name="client_id_filter" hx-get="/work-entries" hx-target="#content" hx-push-url="true" hx-include="[name='month_filter']">
                         <option value="">全ての取引先</option>
-                        ${clients.map(client => `<option value="${client.id}" ${client.id === selectedClientId ? 'selected' : ''}>${client.name}</option>`).join('')}
+                        ${clients.map(client => `<option value="${client.id}" ${client.id === selectedClientId ? 'selected' : ''}>${esc(client.name)}</option>`).join('')}
                     </select>
                 </div>
             </div>
